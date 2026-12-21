@@ -1,0 +1,12 @@
+# Velociraptor binary: download it yourself, do not commit it
+lab/velociraptor
+
+# Lab and collection results: they hold logs and preferences of the test account
+*.noindex/
+dfir_lab_results_*
+*.zip
+
+# Python and macOS noise
+__pycache__/
+*.pyc
+.DS_Store
