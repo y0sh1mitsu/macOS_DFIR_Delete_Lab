@@ -1,0 +1,58 @@
+name: MacOS.System.LocalSnapshots
+description: |
+  Lists the APFS local snapshots of a Mac.
+
+  A snapshot keeps the file system as it was when it was taken, so a
+  file deleted afterwards is still present in it. Time Machine local
+  snapshots are taken about hourly and kept for about 24 hours, which
+  makes this list worth collecting early.
+
+  The name of a Time Machine local snapshot holds its creation time,
+  in local time.
+
+  **NOTES**
+
+  - This artifact only lists snapshots. Mounting one read-only
+    (`mount_apfs -s <name> <volume> <mount point>`) is left to the
+    examiner.
+  - `tmutil` and `diskutil` are run on the endpoint.
+
+author: Julien Houry (@y0sh1mitsu)
+
+reference:
+  - https://www.forensicfocus.com/webinars/ask-the-expert-the-importance-of-apfs-snapshots-in-investigations/
+  - https://eclecticlight.co/2026/11/10/dumpster-diving-how-the-trash-works/
+
+type: CLIENT
+
+precondition: SELECT OS FROM info() WHERE OS =~ 'darwin'
+
+required_permissions:
+  - EXECVE
+
+parameters:
+  - name: Volume
+    default: /System/Volumes/Data
+    description: The volume to list snapshots for.
+
+sources:
+  - name: TimeMachineLocal
+    query: |
+      SELECT Stdout AS Snapshot,
+             parse_string_with_regex(string=Stdout,
+                 regex='''(?P<Date>\d{4}-\d{2}-\d{2})-(?P<Time>\d{6})'''
+             ).Date AS LocalDate,
+             parse_string_with_regex(string=Stdout,
+                 regex='''(?P<Date>\d{4}-\d{2}-\d{2})-(?P<Time>\d{6})'''
+             ).Time AS LocalTime,
+             Volume
+      FROM execve(argv=["/usr/bin/tmutil", "listlocalsnapshots", Volume],
+                  sep="\n", length=1000000)
+      WHERE Stdout =~ "com\\.apple"
+
+  - name: DiskUtil
+    query: |
+      SELECT Stdout AS Line, Volume
+      FROM execve(argv=["/usr/sbin/diskutil", "apfs", "listSnapshots", Volume],
+                  sep="\n", length=1000000)
+      WHERE Stdout

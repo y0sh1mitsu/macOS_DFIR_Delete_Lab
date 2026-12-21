@@ -1,0 +1,237 @@
+name: MacOS.Forensics.Trash
+description: |
+  Lists the content of the macOS Trash folders and recovers the Finder
+  "Put Back" records from the `.DS_Store` file of each Trash folder.
+
+  The Finder does not store the original location of a trashed item on
+  the item itself. It writes two records in the `.DS_Store` file of the
+  Trash folder, keyed by the name the item has in the Trash:
+
+  - `ptbL`: the folder the item came from
+  - `ptbN`: the name the item had
+
+  The PutBack source carves these records wherever they sit in the file
+  instead of walking the B-tree. It therefore also returns records left
+  in unallocated parts of the `.DS_Store`. A record is not proof that
+  the item is still in the Trash: compare with the TrashItems source.
+
+  **NOTES**
+
+  - Put-back records carry no timestamp. The timestamps of the
+    `.DS_Store` file are returned as a rough bracket. The change time
+    (Ctime) of a trashed item, in the TrashItems source, is the time
+    of the move unless its metadata changed afterwards.
+  - Items removed with `rm` never enter the Trash and have no record.
+  - In lab tests on macOS 27.2.1, items trashed by the Finder had a
+    `ptbL` starting with `System/Volumes/Data/`, while an item trashed
+    through `NSFileManager` had a `ptbL` starting with `Users/`. An
+    archive trashed by Safari after a download had no record at all.
+  - The Finder writes the `.DS_Store` late: seconds, sometimes
+    minutes, after the item is trashed.
+  - Emptying the Trash deletes its `.DS_Store`. Collect before, or
+    read the file from a snapshot or a backup.
+  - Put Back moves the records to the `.DS_Store` of the folder the
+    item returns to. Add that folder to DSStoreGlobs to find items
+    that were trashed and then restored.
+  - RecordCount above 2 means that carving found extra copies of a
+    record. Offsets lists where each copy sits in the file.
+  - The Finder can empty the Trash on its own after 30 days. The
+    FinderSettings source reports that preference.
+  - The inode of each trashed item comes from `/usr/bin/stat`, because
+    Velociraptor does not expose it on macOS. It matches the FileId of
+    the FSEvents records of the same file. Set FetchInode to N to avoid
+    running a command.
+  - The Velociraptor client needs Full Disk Access to read the Trash.
+
+author: Julien Houry (@y0sh1mitsu)
+
+reference:
+  - https://papers.put.as/papers/macosx/2019/summit_archive_1565288427.pdf
+  - https://eclecticlight.co/2026/11/10/dumpster-diving-how-the-trash-works/
+  - https://support.apple.com/guide/mac-help/delete-files-and-folders-on-mac-mchlp1093/mac
+
+type: CLIENT
+
+precondition: SELECT OS FROM info() WHERE OS =~ 'darwin'
+
+required_permissions:
+  - EXECVE
+
+parameters:
+  - name: TrashItemGlobs
+    type: csv
+    description: Items inside the Trash folders (user, iCloud Drive, other volumes).
+    default: |
+      Glob
+      /Users/*/.Trash/*
+      /Users/*/Library/Mobile Documents/.Trash/*
+      /Volumes/*/.Trashes/*/*
+      /System/Volumes/Data/.Trashes/*/*
+  - name: DSStoreGlobs
+    type: csv
+    description: The .DS_Store file of each Trash folder.
+    default: |
+      Glob
+      /Users/*/.Trash/.DS_Store
+      /Users/*/Library/Mobile Documents/.Trash/.DS_Store
+      /Volumes/*/.Trashes/*/.DS_Store
+      /System/Volumes/Data/.Trashes/*/.DS_Store
+  - name: FinderPlistGlob
+    default: /Users/*/Library/Preferences/com.apple.finder.plist
+  - name: MaxDSStoreSize
+    type: int
+    default: "20000000"
+    description: Read up to that many bytes of each .DS_Store file.
+  - name: FetchXattr
+    type: bool
+    default: Y
+    description: Also return the extended attributes of each trashed item.
+  - name: FetchInode
+    type: bool
+    default: Y
+    description: |
+      Ask /usr/bin/stat for the inode of each trashed item. It is the
+      value FSEvents reports as FileId.
+
+export: |
+    -- glob() does not expose the inode on macOS (Sys is empty there),
+    -- so the TrashItems source asks stat(1) for it.
+    LET InodeOf(Path) = SELECT Stdout
+      FROM execve(argv=["/usr/bin/stat", "-f", "%i", Path], length=100)
+      LIMIT 1
+
+    -- The two put-back records are found by their structure id
+    -- followed by the "ustr" data type.
+    LET PutBackRule = '''
+    rule PutBack {
+      strings:
+        $ptbL = "ptbLustr"
+        $ptbN = "ptbNustr"
+      condition:
+        any of them
+    }
+    '''
+
+    -- Strings in a .DS_Store are UTF-16 big endian. Swap each byte
+    -- pair of the hex form, then decode as UTF-16 little endian.
+    LET U16BE(Hex) = utf16(string=unhex(string=regex_replace(
+        source=Hex, re="(..)(..)", replace="$2$1")))
+
+    -- A record starts with the length of its file name (uint32 big
+    -- endian, counted in UTF-16 units) followed by the name itself.
+    -- Pre is the hex of the bytes right before the structure id: find
+    -- the smallest N for which the 4 bytes before the last 2*N bytes
+    -- hold N.
+    LET NameLength(Pre) = SELECT _value AS N
+      FROM range(start=1, end=256, step=1)
+      WHERE len(list=Pre) >= 4 * _value + 8
+        AND substr(str=Pre,
+                   start=len(list=Pre) - 4 * _value - 8,
+                   end=len(list=Pre) - 4 * _value) = format(format="%08x", args=_value)
+      LIMIT 1
+
+sources:
+  - name: TrashItems
+    query: |
+      SELECT OSPath,
+             OSPath.Basename AS Name,
+             if(condition=FetchInode,
+                then=int(int=regex_replace(
+                    source=InodeOf(Path=str(str=OSPath))[0].Stdout,
+                    re="[^0-9]", replace=""))) AS Inode,
+             Mode.String AS Mode,
+             Size, IsDir,
+             Mtime, Atime, Ctime, Btime,
+             if(condition=FetchXattr,
+                then=xattr(filename=OSPath, accessor="file")) AS XAttr
+      FROM glob(globs=TrashItemGlobs.Glob)
+
+  - name: PutBack
+    query: |
+      LET DSStores = SELECT OSPath, Size, Mtime, Ctime, Btime,
+             format(format="%x", args=read_file(
+                 filename=OSPath, length=MaxDSStoreSize)) AS Hex
+        FROM glob(globs=DSStoreGlobs.Glob)
+
+      LET Hits = SELECT * FROM foreach(row=DSStores, query={
+          SELECT OSPath AS DSStore,
+                 Mtime AS DSStoreMtime,
+                 Ctime AS DSStoreCtime,
+                 Btime AS DSStoreBtime,
+                 if(condition=String.Name =~ "ptbL",
+                    then="ptbL", else="ptbN") AS Record,
+                 String.Offset AS Offset,
+                 Hex
+          FROM yara(rules=PutBackRule, files=OSPath,
+                    accessor="file", number=100000)
+        })
+
+      -- The value follows the 8 bytes of the marker: a uint32 big
+      -- endian length in UTF-16 units, then the string.
+      LET Records = SELECT DSStore, DSStoreMtime, DSStoreCtime, DSStoreBtime,
+             Record, Offset, Hex,
+             int(int="0x" + substr(str=Hex,
+                 start=2 * (Offset + 8), end=2 * (Offset + 12))) AS _Len,
+             substr(str=Hex,
+                 start=if(condition=2 * Offset > 1028,
+                          then=2 * Offset - 1028, else=0),
+                 end=2 * Offset) AS _Pre
+        FROM Hits
+
+      LET Decoded = SELECT DSStore, DSStoreMtime, DSStoreCtime, DSStoreBtime,
+             Record, Offset, _Pre,
+             U16BE(Hex=substr(str=Hex,
+                 start=2 * (Offset + 12),
+                 end=2 * (Offset + 12) + 4 * _Len)) AS Value,
+             NameLength(Pre=_Pre)[0].N AS _N
+        FROM Records
+        WHERE _Len > 0 AND _Len < 2048
+          -- Skip a copy cut off by the end of the file.
+          AND 2 * (Offset + 12) + 4 * _Len <= len(list=Hex)
+
+      LET AllRecords <= SELECT DSStore,
+             if(condition=_N,
+                then=U16BE(Hex=substr(str=_Pre,
+                    start=len(list=_Pre) - 4 * _N,
+                    end=len(list=_Pre)))) AS TrashName,
+             Record, Value, Offset,
+             DSStoreMtime, DSStoreCtime, DSStoreBtime
+        FROM Decoded
+
+      LET Lookup(D, T, R) = SELECT Value FROM AllRecords
+        WHERE DSStore = D AND TrashName = T AND Record = R
+        LIMIT 1
+
+      -- One row per item: where it came from and what it was called.
+      SELECT DSStore, TrashName,
+             Lookup(D=DSStore, T=TrashName, R="ptbL")[0].Value AS OriginalFolder,
+             Lookup(D=DSStore, T=TrashName, R="ptbN")[0].Value AS OriginalName,
+             count() AS RecordCount,
+             enumerate(items=Offset) AS Offsets,
+             DSStoreMtime, DSStoreCtime, DSStoreBtime
+      FROM AllRecords
+      GROUP BY DSStore, TrashName
+
+  - name: FinderSettings
+    query: |
+      SELECT OSPath,
+             plist(file=OSPath).FXRemoveOldTrashItems AS RemoveOldTrashItems,
+             plist(file=OSPath).WarnOnEmptyTrash AS WarnOnEmptyTrash,
+             Mtime
+      FROM glob(globs=FinderPlistGlob)
+
+column_types:
+  - name: Mtime
+    type: timestamp
+  - name: Atime
+    type: timestamp
+  - name: Ctime
+    type: timestamp
+  - name: Btime
+    type: timestamp
+  - name: DSStoreMtime
+    type: timestamp
+  - name: DSStoreCtime
+    type: timestamp
+  - name: DSStoreBtime
+    type: timestamp

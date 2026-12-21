@@ -1,0 +1,224 @@
+name: MacOS.Forensics.Biome
+description: |
+  Parses Biome stream files stored in the SEGB version 2 container and
+  returns one row per entry, with its time, its state and the strings
+  found in its payload.
+
+  The default glob targets the `App.MenuItem` stream, which appeared
+  with macOS 26 and records the text of the menu items a user selects
+  ("Move to Trash", "Put Back" and so on). Point StreamGlob at
+  another stream to read it the same way.
+
+  The payload of an entry is a protobuf message whose schema is not
+  published. On macOS 27.2.1 every `App.MenuItem` entry had the same
+  layout: field 1 is the bundle identifier of the application, and
+  field 3 is the title of the menu item, repeated when the item sits
+  inside a menu or a submenu (the parent first, then the item). The
+  artifact decodes these two fields as `BundleId` and `MenuPath`. It
+  also returns the readable strings of the payload and the payload in
+  hex, so that entries with another layout are not lost.
+  The entry time comes from the SEGB trailer, not from the payload.
+
+  **NOTES**
+
+  - Menu item text is stored as displayed, so it follows the language
+    and the regional variant of the system. An English system with
+    British resources records "Move to Bin", not "Move to Trash".
+  - In lab tests on macOS 27.2.1, menu items chosen with the mouse were
+    recorded. The same commands given with a keyboard shortcut were
+    not.
+  - Only SEGB version 2 files are parsed (magic `SEGB` at offset 0).
+  - The Velociraptor client needs Full Disk Access to read
+    `~/Library/Biome`.
+
+author: Julien Houry (@y0sh1mitsu)
+
+reference:
+  - https://unit42.paloaltonetworks.com/new-macos-artifact-discovered/
+  - https://github.com/cclgroupltd/ccl-segb
+  - https://cellebrite.com/en/understanding-and-decoding-the-newest-ios-segb-format/
+
+type: CLIENT
+
+precondition: SELECT OS FROM info() WHERE OS =~ 'darwin'
+
+parameters:
+  - name: StreamGlob
+    description: The files of the stream to parse.
+    default: /Users/*/Library/Biome/streams/restricted/App.MenuItem/local/*
+  - name: StringRegex
+    type: regex
+    default: .
+    description: Only return entries with a payload string matching this regex.
+  - name: MaxFileSize
+    type: int
+    default: "50000000"
+    description: Read up to that many bytes of each file.
+
+export: |
+    -- SEGB v2: a 32 byte header, the entries, then a trailer of 16
+    -- bytes per entry at the very end of the file.
+    LET SEGB2Profile = '''[
+      ["Header", 32, [
+        ["Magic", 0, "String", {length: 4}],
+        ["Count", 4, "int32"],
+        ["__Created", 8, "float64"],
+        ["Created", 0, "Value", {
+           value: "x=>timestamp(epoch=x.__Created + 978307200)"
+        }]
+      ]],
+      ["TrailerEntry", 16, [
+        ["EndOffset", 0, "int32"],
+        ["State", 4, "int32"],
+        ["__Created", 8, "float64"],
+        ["Created", 0, "Value", {
+           value: "x=>timestamp(epoch=x.__Created + 978307200)"
+        }]
+      ]]
+    ]'''
+
+    LET EntryState <= dict(`1`="Written", `3`="Deleted", `4`="Empty")
+
+    -- The trailer entries of one file.
+    LET Trailer(Data, FileSize, Count) = SELECT
+           parse_binary(filename=Data, accessor="data",
+               profile=SEGB2Profile, struct="TrailerEntry",
+               offset=FileSize - 16 * Count + 16 * _value) AS E
+      FROM range(start=0, end=Count, step=1)
+
+    -- An entry starts where the previous one ends, aligned to 4 bytes.
+    -- End offsets are relative to the end of the header. A stale
+    -- trailer entry can shift the start of the next payload by a few
+    -- bytes: the entry time is not affected.
+    LET PreviousEnd(List, End) = SELECT EndOffset
+      FROM foreach(row=List)
+      WHERE EndOffset < End AND State != 4
+      ORDER BY EndOffset DESC
+      LIMIT 1
+
+    -- Readable strings of a payload: everything that is not a letter,
+    -- a digit, punctuation or a space becomes a separator.
+    LET PayloadStrings(Payload) = filter(
+        list=split(
+            string=regex_replace(source=Payload,
+                re='''[^\p{L}\p{N}\p{P}\p{Zs}]+''', replace="\n"),
+            sep="\n"),
+        regex="^.{3,}$")
+
+    -- One length-delimited protobuf field, read from the payload in
+    -- hex. Tag is the expected tag byte: "0a" is field 1 and "1a" is
+    -- field 3. Lengths above 127 bytes are not decoded.
+    LET PBField(Hex, Tag) = if(
+        condition= substr(str=Hex, start=0, end=2) = Tag
+            AND len(list=Hex) >= 4
+            AND int(int="0x" + substr(str=Hex, start=2, end=4)) < 128,
+        then=dict(
+            -- substr() returns the whole string when start >= end, so
+            -- an empty value and an empty remainder are handled apart.
+            Value=if(
+                condition= int(int="0x" + substr(str=Hex, start=2, end=4)) > 0,
+                then=unhex(string=substr(str=Hex, start=4,
+                    end=4 + 2 * int(int="0x" + substr(str=Hex, start=2, end=4)))),
+                else=""),
+            Rest=if(
+                condition= 4 + 2 * int(int="0x" + substr(str=Hex, start=2, end=4))
+                    < len(list=Hex),
+                then=substr(str=Hex,
+                    start=4 + 2 * int(int="0x" + substr(str=Hex, start=2, end=4)),
+                    end=len(list=Hex)),
+                else="")),
+        else=dict(Value="", Rest=""))
+
+sources:
+  - query: |
+      LET Files = SELECT OSPath, Size AS FileSize, Mtime,
+             read_file(filename=OSPath, length=MaxFileSize) AS Data
+        FROM glob(globs=StreamGlob)
+        WHERE NOT IsDir AND Size >= 32
+
+      LET Headers = SELECT * FROM foreach(row=Files, query={
+          SELECT OSPath, FileSize, Mtime, Data,
+                 parse_binary(filename=Data, accessor="data",
+                     profile=SEGB2Profile, struct="Header") AS Header
+          FROM scope()
+        })
+        WHERE Header.Magic = "SEGB"
+          AND Header.Count > 0
+          AND Header.Count * 16 + 32 <= FileSize
+
+      LET WithTrailer = SELECT OSPath, FileSize, Mtime, Data, Header,
+             { SELECT E.EndOffset AS EndOffset,
+                      E.State AS State,
+                      E.Created AS Created
+               FROM Trailer(Data=Data, FileSize=FileSize, Count=Header.Count)
+             } AS TrailerList
+        FROM Headers
+
+      LET Entries = SELECT * FROM foreach(row=WithTrailer, query={
+          SELECT OSPath, Mtime AS FileMtime,
+                 Header.Created AS FileCreated,
+                 Created AS EntryTime,
+                 State,
+                 EndOffset,
+                 32 + 4 * int(int=((PreviousEnd(List=TrailerList,
+                     End=EndOffset)[0].EndOffset || 0) + 3) / 4) AS Start,
+                 Data
+          FROM foreach(row=TrailerList)
+          WHERE State != 4 AND EndOffset > 0
+        })
+
+      LET Decoded = SELECT OSPath, EntryTime,
+             get(item=EntryState, field=str(str=State)) || str(str=State) AS State,
+             Start AS Offset,
+             32 + EndOffset - Start - 8 AS PayloadLength,
+             Data[(Start + 8):(32 + EndOffset)] AS _Payload,
+             FileCreated, FileMtime
+        FROM Entries
+        WHERE 32 + EndOffset - Start >= 8
+
+      LET Hexed = SELECT OSPath, EntryTime, State, Offset, PayloadLength,
+             _Payload, FileCreated, FileMtime,
+             format(format="%x", args=_Payload) AS PayloadHex
+        FROM Decoded
+
+      -- Field 1, then up to three occurrences of field 3.
+      LET F1 = SELECT OSPath, EntryTime, State, Offset, PayloadLength,
+             _Payload, FileCreated, FileMtime, PayloadHex,
+             PBField(Hex=PayloadHex, Tag="0a") AS _B
+        FROM Hexed
+
+      LET F2 = SELECT OSPath, EntryTime, State, Offset, PayloadLength,
+             _Payload, FileCreated, FileMtime, PayloadHex, _B,
+             PBField(Hex=_B.Rest, Tag="1a") AS _M1
+        FROM F1
+
+      LET F3 = SELECT OSPath, EntryTime, State, Offset, PayloadLength,
+             _Payload, FileCreated, FileMtime, PayloadHex, _B, _M1,
+             PBField(Hex=_M1.Rest, Tag="1a") AS _M2
+        FROM F2
+
+      LET F4 = SELECT OSPath, EntryTime, State, Offset, PayloadLength,
+             _Payload, FileCreated, FileMtime, PayloadHex, _B, _M1, _M2,
+             PBField(Hex=_M2.Rest, Tag="1a") AS _M3
+        FROM F3
+
+      SELECT EntryTime, State,
+             _B.Value AS BundleId,
+             -- The regex "." matches everything in VQL, empty strings
+             -- included, so the empty elements are removed with an
+             -- explicit length.
+             filter(list=[_M1.Value, _M2.Value, _M3.Value],
+                    regex="^.{1,}$") AS MenuPath,
+             PayloadStrings(Payload=_Payload) AS Strings,
+             OSPath, Offset, PayloadLength, PayloadHex,
+             FileCreated, FileMtime
+      FROM F4
+      WHERE join(array=Strings, sep="\n") =~ StringRegex
+
+column_types:
+  - name: EntryTime
+    type: timestamp
+  - name: FileCreated
+    type: timestamp
+  - name: FileMtime
+    type: timestamp
